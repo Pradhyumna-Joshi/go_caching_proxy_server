@@ -3,7 +3,6 @@ package server
 import (
 	"encoding/json"
 	"fmt"
-	"github.com/dev/go_proxy/models"
 	"io"
 	"log"
 	"net/http"
@@ -11,14 +10,18 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/dev/go_proxy/algos"
+	"github.com/dev/go_proxy/models"
 )
 
 var (
 	client = &http.Client{
 		Timeout: 5 * time.Second,
 	}
-	cache = make(map[string]models.CacheEntry)
-	m     sync.RWMutex
+	//cache    = make(map[string]models.CacheEntry)
+	cacheMap = make(map[string]*algos.Cache)
+	m        sync.RWMutex
 )
 
 const TTL = 60 * 2 * time.Second // default TTL => 2 mins
@@ -31,9 +34,9 @@ func filterHeader(header string) bool {
 	return false
 }
 
-func Serve(port, origin string) {
+func Serve(port, origin string, capacity int64) {
+	algos.Init()
 	http.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-
 		if r.URL.Path == "/" {
 			json.NewEncoder(w).Encode("Welcome to caching proxy server")
 			return
@@ -43,26 +46,37 @@ func Serve(port, origin string) {
 		url := origin + "/" + path
 
 		m.RLock()
-		cached, ok := cache[url]
+		// get from cache
+		cachedEntry, ok := cacheMap[url]
 		m.RUnlock()
 
-		if ok && cached.ExpiresAt.After(time.Now()) {
-			fmt.Println("FROM cache")
-			for k, v := range cached.Headers {
-				if !filterHeader(k) {
-					w.Header()[k] = v
-				}
-			}
-			w.Header().Set("X-Cache", "HIT")
-			w.WriteHeader(cached.StatusCode)
-			w.Write(cached.Data)
-			return
-		}
-
 		if ok {
+			if cached := cachedEntry.Data; time.Now().Before(cached.ExpiresAt) {
+				fmt.Println("\nFROM cache")
+				algos.DeleteEntry(cachedEntry)
+				newEntry := algos.InsertAtHead(url, cachedEntry.Data)
+
+				m.Lock()
+				cacheMap[url] = newEntry
+				m.Unlock()
+
+				for k, v := range cached.Headers {
+					if !filterHeader(k) {
+						w.Header()[k] = v
+					}
+				}
+				algos.Display()
+				w.Header().Set("X-Cache", "HIT")
+				w.WriteHeader(cached.StatusCode)
+				w.Write(cached.Data)
+				return
+			}
+
 			m.Lock()
-			delete(cache, url)
+			algos.DeleteEntry(cachedEntry)
+			delete(cacheMap, url)
 			m.Unlock()
+
 		}
 
 		resp, err := client.Get(url)
@@ -93,6 +107,7 @@ func Serve(port, origin string) {
 				for _, value := range cc {
 
 					value = strings.TrimSpace(value)
+
 					if value == "no-store" {
 						ttl = 0
 						break
@@ -105,18 +120,32 @@ func Serve(port, origin string) {
 							ttl = time.Duration(sec) * time.Second
 						}
 					}
+
 				}
 			}
 		}
 
 		if ttl != 0 {
+			// put into cache
+
 			m.Lock()
-			cache[url] = models.CacheEntry{
+			if int64(len(cacheMap)) >= capacity {
+				deletedNode := algos.DeleteFromTail()
+				for k, v := range cacheMap {
+					if v == deletedNode {
+						delete(cacheMap, k)
+						break
+					}
+				}
+			}
+			newEntry := models.CacheEntry{
 				StatusCode: resp.StatusCode,
 				Data:       body,
 				ExpiresAt:  time.Now().Add(ttl),
 				Headers:    headers,
 			}
+			newNode := algos.InsertAtHead(url, newEntry)
+			cacheMap[url] = newNode
 			m.Unlock()
 
 		}
@@ -124,8 +153,9 @@ func Serve(port, origin string) {
 		for k, v := range resp.Header {
 			w.Header()[k] = v
 		}
-		w.WriteHeader(resp.StatusCode)
+		algos.Display()
 		w.Header().Set("X-Cache", "MISS")
+		w.WriteHeader(resp.StatusCode)
 		w.Write(body)
 	})
 	fmt.Printf("Caching server running on port %s\n", port)

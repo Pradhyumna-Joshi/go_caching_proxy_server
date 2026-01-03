@@ -6,7 +6,8 @@ import (
 )
 
 type CacheEntry struct {
-	Data      []byte
-	ExpiresAt time.Time
-	Headers   http.Header
+	StatusCode int
+	Data       []byte
+	ExpiresAt  time.Time
+	Headers    http.Header
 }
